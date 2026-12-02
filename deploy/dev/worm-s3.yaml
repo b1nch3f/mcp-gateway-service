@@ -1,0 +1,100 @@
+# Development write-once storage: Versity S3 Gateway with S3 Object Lock,
+# standing in for Amazon S3 Object Lock in compliance mode (design §10.1).
+#
+# MinIO no longer publishes community images, so versitygw is used instead.
+# PoC limitation: versitygw enforces Object Lock through the S3 API only.
+# Anyone with access to the pod's volume or the host can still delete files.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: worm-s3
+  namespace: mcp-gateway-dev
+type: Opaque
+stringData:
+  ROOT_ACCESS_KEY: gateway-worm
+  ROOT_SECRET_KEY: gateway-worm-dev-secret
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: worm-s3
+  namespace: mcp-gateway-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worm-s3
+  namespace: mcp-gateway-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: worm-s3
+  template:
+    metadata:
+      labels:
+        app: worm-s3
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        runAsNonRoot: true
+        appArmorProfile:
+          type: Localhost
+          localhostProfile: k3s-container
+      initContainers:
+        - name: dirs
+          image: docker.io/library/busybox:1.37
+          command: ["sh", "-c", "mkdir -p /data/buckets /data/versions"]
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: versitygw
+          image: docker.io/versity/versitygw:v1.11.0
+          args: ["posix", "--versioning-dir", "/data/versions", "/data/buckets"]
+          envFrom:
+            - secretRef:
+                name: worm-s3
+          env:
+            - name: VGW_PORT
+              value: ":7070"
+          ports:
+            - containerPort: 7070
+          readinessProbe:
+            tcpSocket:
+              port: 7070
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: worm-s3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: worm-s3
+  namespace: mcp-gateway-dev
+spec:
+  type: ClusterIP
+  selector:
+    app: worm-s3
+  ports:
+    - port: 7070
+      targetPort: 7070

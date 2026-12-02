@@ -1,0 +1,52 @@
+# Istio install for the dev k3s cluster:
+#   istioctl install -f deploy/dev/istio.yaml -y
+#
+# istiod and the ingress gateway use the k3s-container AppArmor profile
+# (deploy/dev/apparmor). This host's built-in container profile blocks signals
+# between threads and processes in a container, including the SIGURG that Go
+# programs use for scheduling.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+metadata:
+  name: dev
+  namespace: istio-system
+spec:
+  profile: default
+  meshConfig:
+    # Envoy sidecars refuse traffic to destinations that are not registered
+    # in the mesh, instead of passing it through.
+    outboundTrafficPolicy:
+      mode: REGISTRY_ONLY
+    # No automatic retries anywhere in the mesh. Istio's default retries
+    # failed requests twice, including POSTs, which could run a tool call
+    # twice (design §11). Retries must be added per route, deliberately.
+    defaultHttpRetryPolicy:
+      attempts: 0
+  components:
+    pilot:
+      k8s:
+        overlays:
+          - kind: Deployment
+            name: istiod
+            patches:
+              - path: spec.template.spec.securityContext.appArmorProfile
+                value:
+                  type: Localhost
+                  localhostProfile: k3s-container
+    ingressGateways:
+      - name: istio-ingressgateway
+        enabled: true
+        k8s:
+          # Not exposed outside the cluster. k3s would publish a LoadBalancer
+          # service on the host's network address. Reach it locally with
+          # kubectl port-forward, which listens only on 127.0.0.1.
+          service:
+            type: ClusterIP
+          overlays:
+            - kind: Deployment
+              name: istio-ingressgateway
+              patches:
+                - path: spec.template.spec.securityContext.appArmorProfile
+                  value:
+                    type: Localhost
+                    localhostProfile: k3s-container

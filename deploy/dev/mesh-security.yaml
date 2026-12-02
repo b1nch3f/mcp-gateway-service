@@ -1,0 +1,50 @@
+# Mesh-wide strict mTLS, and access rules for the gateway's dev dependencies.
+#
+# Workloads with an Istio sidecar accept only mTLS from other workloads in the
+# mesh. kubectl port-forward connects inside the pod and is not affected.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT
+---
+# PostgreSQL: only the gateway.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: postgres-gateway-only
+  namespace: mcp-gateway-dev
+spec:
+  selector:
+    matchLabels:
+      app: postgres
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/mcp-gateway/sa/mcp-gateway"]
+      to:
+        - operation:
+            ports: ["5432"]
+---
+# Write-once evidence store: only the gateway.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: worm-s3-gateway-only
+  namespace: mcp-gateway-dev
+spec:
+  selector:
+    matchLabels:
+      app: worm-s3
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/mcp-gateway/sa/mcp-gateway"]
+      to:
+        - operation:
+            ports: ["7070"]

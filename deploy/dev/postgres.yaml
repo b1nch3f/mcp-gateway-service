@@ -1,0 +1,94 @@
+# Development PostgreSQL for the MCP gateway. Not for production:
+# the password is fixed and stored in plain text.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-gateway-dev
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres
+  namespace: mcp-gateway-dev
+type: Opaque
+stringData:
+  POSTGRES_DB: gateway
+  POSTGRES_USER: gateway
+  POSTGRES_PASSWORD: gateway-dev
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres
+  namespace: mcp-gateway-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: mcp-gateway-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      # Run as the image's postgres user (UID 70 in the Alpine image), so the
+      # entrypoint skips its gosu step, which hung under k3s.
+      securityContext:
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        runAsNonRoot: true
+        # Pod-wide, so it also covers any sidecar Istio adds. See deploy/dev/apparmor.
+        appArmorProfile:
+          type: Localhost
+          localhostProfile: k3s-container
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+          envFrom:
+            - secretRef:
+                name: postgres
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "gateway", "-d", "gateway"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: mcp-gateway-dev
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

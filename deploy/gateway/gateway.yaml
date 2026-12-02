@@ -1,0 +1,193 @@
+# The MCP gateway in k3s (development settings).
+#
+# Agent endpoint (8080): reachable only through the Istio ingress gateway,
+#   at /mcp/{server}.
+# Chat UI and admin API (8081): not reachable from inside the cluster at all.
+#   Use: kubectl -n mcp-gateway port-forward svc/mcp-gateway 8081:8081
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-gateway
+  labels:
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+type: Opaque
+stringData:
+  GATEWAY_DATABASE_URL: postgres://gateway:gateway-dev@postgres.mcp-gateway-dev.svc.cluster.local:5432/gateway
+  GATEWAY_WORM_ACCESS_KEY: gateway-worm
+  GATEWAY_WORM_SECRET_KEY: gateway-worm-dev-secret
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+data:
+  GATEWAY_LISTEN: ":8080"
+  GATEWAY_UI_LISTEN: ":8081"
+  GATEWAY_OIDC_ISSUER: http://localhost:8180/realms/poc
+  GATEWAY_OIDC_JWKS_URL: http://keycloak.identity-dev.svc.cluster.local:8080/realms/poc/protocol/openid-connect/certs
+  GATEWAY_AUDIENCE: mcp-gateway
+  GATEWAY_UI_AUDIENCE: mcp-gateway-ui
+  GATEWAY_UI_CLIENT_ID: gateway-ui
+  GATEWAY_RP_ID: localhost
+  GATEWAY_RP_ORIGIN: http://localhost:8080
+  GATEWAY_WORM_ENDPOINT: http://worm-s3.mcp-gateway-dev.svc.cluster.local:7070
+  GATEWAY_WORM_BUCKET: gateway-evidence
+  GATEWAY_PEOPLE_FILE: /etc/mcp-gateway/people.json
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-gateway
+  template:
+    metadata:
+      labels:
+        app: mcp-gateway
+    spec:
+      serviceAccountName: mcp-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+        appArmorProfile:
+          type: Localhost
+          localhostProfile: k3s-container
+      containers:
+        - name: gateway
+          image: docker.io/local/mcp-gateway:dev
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef:
+                name: mcp-gateway
+            - secretRef:
+                name: mcp-gateway
+          ports:
+            - name: http-agent
+              containerPort: 8080
+            - name: http-ui
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: people
+              mountPath: /etc/mcp-gateway
+              readOnly: true
+      volumes:
+        - name: people
+          configMap:
+            name: mcp-gateway-people
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app: mcp-gateway
+  ports:
+    - name: http-agent
+      port: 8080
+      targetPort: 8080
+    - name: http-ui
+      port: 8081
+      targetPort: 8081
+---
+# Only the ingress gateway may reach the agent endpoint. No rule allows the
+# UI API port, so no workload in the mesh can reach it.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+spec:
+  selector:
+    matchLabels:
+      app: mcp-gateway
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+      to:
+        - operation:
+            ports: ["8080"]
+            paths: ["/mcp/*"]
+            methods: ["POST", "GET", "DELETE"]
+---
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts: ["*"]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: mcp-gateway
+  namespace: mcp-gateway
+spec:
+  hosts: ["*"]
+  gateways: ["mcp-gateway"]
+  http:
+    - match:
+        - uri:
+            prefix: /mcp/
+      route:
+        - destination:
+            host: mcp-gateway.mcp-gateway.svc.cluster.local
+            port:
+              number: 8080
+      timeout: 60s
+      retries:
+        attempts: 0
